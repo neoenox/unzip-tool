@@ -309,10 +309,10 @@ def list_contents(archive: str | os.PathLike, password: bytes | None = None) -> 
                     Entry(item.filename, item.file_size, item.is_dir())
                     for item in rf.infolist()
                 ]
-            _validate_archive_limits(entries)
-            return entries
         except (rarfile.PasswordRequired, rarfile.RarWrongPassword) as e:
             raise PasswordRequiredError("パスワードを入力してください。") from e
+        _validate_archive_limits(entries)
+        return entries
     import py7zr
     try:
         with py7zr.SevenZipFile(archive, password=_password_text(password)) as sf:
@@ -324,14 +324,16 @@ def list_contents(archive: str | os.PathLike, password: bytes | None = None) -> 
                 )
                 for item in sf.list()
             ]
-        _validate_archive_limits(entries)
-        return entries
     except py7zr.exceptions.PasswordRequired as e:
         raise PasswordRequiredError("パスワードを入力してください。") from e
     except (py7zr.exceptions.Bad7zFile, TypeError, ValueError, EOFError, lzma.LZMAError) as e:
         if password and archive_needs_password(archive):
             raise PasswordRequiredError("パスワードが違うか、書庫が壊れています。入力して再試行してください。") from e
         raise
+    # Keep policy failures outside the parser exception mapping above; an
+    # oversized encrypted archive must not be mislabeled as a password error.
+    _validate_archive_limits(entries)
+    return entries
 
 def archive_needs_password(archive: str | os.PathLike) -> bool:
     kind = detect_kind(archive)
