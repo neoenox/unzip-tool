@@ -19,6 +19,37 @@ from typing import Callable, Literal
 
 ArchiveKind = Literal["zip", "tar", "rar", "7z"]
 
+def _env_limit(name: str, default: int, hard_max: int) -> int:
+    """Read a positive operator override without allowing an unbounded limit."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return default
+    return min(value, hard_max) if value > 0 else default
+
+
+# Conservative defaults; advanced users may raise them with environment variables.
+MAX_ARCHIVE_ENTRIES = _env_limit("KANTAN_MAX_ARCHIVE_ENTRIES", 50_000, 250_000)
+MAX_TOTAL_UNCOMPRESSED_BYTES = _env_limit(
+    "KANTAN_MAX_UNCOMPRESSED_BYTES", 2 * 1024**3, 16 * 1024**3
+)
+ARCHIVE_ENTRY_LIMIT_MESSAGE = (
+    f"書庫内の項目数が上限（{MAX_ARCHIVE_ENTRIES:,}件）を超えています。"
+)
+ARCHIVE_SIZE_LIMIT_MESSAGE = (
+    "書庫の展開後サイズが上限（"
+    f"{MAX_TOTAL_UNCOMPRESSED_BYTES:,} bytes）を超えています。"
+)
+ARCHIVE_SIZE_UNKNOWN_MESSAGE = (
+    "書庫内のファイルサイズを安全に確認できないため、解凍を中止しました。"
+)
+ARCHIVE_SIZE_MISMATCH_MESSAGE = (
+    "展開中の実データ量が書庫の事前情報と一致しないため、解凍を中止しました。"
+)
+
 SUPPORTED_SUFFIXES = (".zip", ".7z", ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz", ".tar.xz", ".txz", ".rar")
 
 RAR_TOOL_HELP = (
@@ -221,8 +252,25 @@ def _safe_join(base: Path, *parts: str) -> Path:
 @dataclass
 class Entry:
     name: str
-    size: int
+    size: int | None
     is_dir: bool
+
+
+def _validate_archive_limits(entries: list[Entry]) -> int:
+    """Reject excessive entry counts and unknown/oversized file metadata."""
+    if len(entries) > MAX_ARCHIVE_ENTRIES:
+        raise ValueError(ARCHIVE_ENTRY_LIMIT_MESSAGE)
+    total_bytes = 0
+    for entry in entries:
+        if entry.is_dir:
+            continue
+        size = entry.size
+        if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+            raise ValueError(ARCHIVE_SIZE_UNKNOWN_MESSAGE)
+        total_bytes += size
+        if total_bytes > MAX_TOTAL_UNCOMPRESSED_BYTES:
+            raise ValueError(ARCHIVE_SIZE_LIMIT_MESSAGE)
+    return total_bytes
 
 
 def _zip_name(info) -> str:
@@ -233,10 +281,23 @@ def list_contents(archive: str | os.PathLike, password: bytes | None = None) -> 
     kind = detect_kind(archive)
     if kind == "zip":
         with zipfile.ZipFile(archive) as zf:
-            return [Entry(_zip_name(i), i.file_size, i.is_dir()) for i in zf.infolist()]
+            entries = [
+                Entry(_zip_name(i), i.file_size, i.is_dir())
+                for i in zf.infolist()
+            ]
+        _validate_archive_limits(entries)
+        return entries
     if kind == "tar":
+        entries = []
         with tarfile.open(archive, "r:*") as tf:
-            return [Entry(i.name, i.size, i.isdir()) for i in tf.getmembers()]
+            # Iterate rather than getmembers() so an excessive TAR stops at the
+            # configured threshold instead of materializing the entire archive.
+            for item in tf:
+                if len(entries) >= MAX_ARCHIVE_ENTRIES:
+                    raise ValueError(ARCHIVE_ENTRY_LIMIT_MESSAGE)
+                entries.append(Entry(item.name, item.size, item.isdir()))
+        _validate_archive_limits(entries)
+        return entries
     if kind == "rar":
         import rarfile
         _setup_rar_tool()
@@ -244,20 +305,33 @@ def list_contents(archive: str | os.PathLike, password: bytes | None = None) -> 
             with rarfile.RarFile(archive) as rf:
                 if password:
                     rf.setpassword(_password_text(password))
-                return [Entry(i.filename, i.file_size, i.is_dir()) for i in rf.infolist()]
+                entries = [
+                    Entry(item.filename, item.file_size, item.is_dir())
+                    for item in rf.infolist()
+                ]
+            _validate_archive_limits(entries)
+            return entries
         except (rarfile.PasswordRequired, rarfile.RarWrongPassword) as e:
             raise PasswordRequiredError("パスワードを入力してください。") from e
     import py7zr
     try:
         with py7zr.SevenZipFile(archive, password=_password_text(password)) as sf:
-            return [Entry(i.filename, i.uncompressed or 0, i.is_directory) for i in sf.list()]
+            entries = [
+                Entry(
+                    item.filename,
+                    0 if item.is_directory and item.uncompressed is None else item.uncompressed,
+                    item.is_directory,
+                )
+                for item in sf.list()
+            ]
+        _validate_archive_limits(entries)
+        return entries
     except py7zr.exceptions.PasswordRequired as e:
         raise PasswordRequiredError("パスワードを入力してください。") from e
     except (py7zr.exceptions.Bad7zFile, TypeError, ValueError, EOFError, lzma.LZMAError) as e:
         if password and archive_needs_password(archive):
             raise PasswordRequiredError("パスワードが違うか、書庫が壊れています。入力して再試行してください。") from e
         raise
-
 
 def archive_needs_password(archive: str | os.PathLike) -> bool:
     kind = detect_kind(archive)
@@ -322,7 +396,7 @@ def _extract_into(archive: str | os.PathLike, dest: Path,
     if not entries and not password and _archive_needs_password_quiet(archive):
         # ヘッダ暗号化RAR等: 一覧が空でもPW要求ありなら空フォルダを作らず促す
         raise PasswordRequiredError("パスワードを入力してください。")
-    total_bytes = sum(entry.size for entry in entries if not entry.is_dir)
+    total_bytes = _validate_archive_limits(entries)
     copied = 0
     class ProgressReader:
         def __init__(self, source):
@@ -330,11 +404,18 @@ def _extract_into(archive: str | os.PathLike, dest: Path,
         def read(self, size):
             nonlocal copied
             data = self.source.read(size)
-            copied += len(data)
+            next_copied = copied + len(data)
+            if next_copied > MAX_TOTAL_UNCOMPRESSED_BYTES:
+                raise ValueError(ARCHIVE_SIZE_LIMIT_MESSAGE)
+            if next_copied > total_bytes:
+                raise ValueError(ARCHIVE_SIZE_MISMATCH_MESSAGE)
+            copied = next_copied
             if on_bytes:
                 on_bytes(copied, total_bytes)
             return data
     def copy_members(members, open_member):
+        if len(members) != len(entries):
+            raise ValueError(ARCHIVE_SIZE_MISMATCH_MESSAGE)
         for i, (entry, member) in enumerate(zip(entries, members), 1):
             if on_file:
                 on_file(entry.name)
@@ -399,8 +480,20 @@ def _extract_into(archive: str | os.PathLike, dest: Path,
                 # 実体のあるメンバーだけを明示指定して展開する。
                 targets = [i.filename for i in sf.files if i.filename != "."]
                 sf.extract(path=dest, targets=targets)
+                actual_bytes = 0
+                for path in dest.rglob("*"):
+                    if path.is_symlink():
+                        raise ValueError("リンクを含む書庫は解凍できません。")
+                    if path.is_file():
+                        actual_bytes += path.stat().st_size
+                        if actual_bytes > MAX_TOTAL_UNCOMPRESSED_BYTES:
+                            raise ValueError(ARCHIVE_SIZE_LIMIT_MESSAGE)
+                        if actual_bytes > total_bytes:
+                            raise ValueError(ARCHIVE_SIZE_MISMATCH_MESSAGE)
+                if actual_bytes != total_bytes:
+                    raise ValueError(ARCHIVE_SIZE_MISMATCH_MESSAGE)
                 if on_bytes:
-                    on_bytes(total_bytes, total_bytes)
+                    on_bytes(actual_bytes, total_bytes)
                 if on_progress:
                     on_progress(len(entries), len(entries))
         except py7zr.exceptions.PasswordRequired as e:
