@@ -475,7 +475,11 @@ def _extract_into(archive: str | os.PathLike, dest: Path,
     else:
         import py7zr
         try:
-            with py7zr.SevenZipFile(archive, password=_password_text(password)) as sf:
+            with py7zr.SevenZipFile(
+                archive,
+                password=_password_text(password),
+                max_extract_size=MAX_TOTAL_UNCOMPRESSED_BYTES,
+            ) as sf:
                 if any(not (i.is_directory or i.is_file) or i.is_symlink or i.is_junction for i in sf.files):
                     raise ValueError("リンクや特殊ファイルを含む書庫は解凍できません。")
                 if on_file:
