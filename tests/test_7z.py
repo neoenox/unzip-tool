@@ -5,12 +5,23 @@
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 import py7zr
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from unzipper import _check_names_safe, _extract_into, PasswordRequiredError, default_dest_for, detect_kind, extract_archive, is_supported, list_contents  # noqa: E402
+from unzipper import (
+    Entry,
+    _check_names_safe,
+    _extract_into,
+    PasswordRequiredError,
+    default_dest_for,
+    detect_kind,
+    extract_archive,
+    is_supported,
+    list_contents,
+)  # noqa: E402
 
 
 def make_7z(base: Path, name: str = "t.7z", password: str | None = None) -> Path:
@@ -56,6 +67,28 @@ def test_7z_reports_files_and_bytes() -> None:
     assert chunks and chunks[-1][0] == chunks[-1][1] > 0, chunks
 
 
+def test_7z_actual_decompressed_bytes_are_bounded_even_if_metadata_is_understated() -> None:
+    tmp = Path(tempfile.mkdtemp(prefix="7zlimit-"))
+    zpath = make_7z(tmp)
+    understated = [
+        Entry(".", 0, True),
+        Entry("hello.txt", 1, False),
+        Entry("日本語.txt", 1, False),
+        Entry("sub", 0, True),
+        Entry("sub/a.bin", 1, False),
+    ]
+    with patch("unzipper.MAX_TOTAL_UNCOMPRESSED_BYTES", 10):
+        with patch("unzipper.list_contents", return_value=understated):
+            try:
+                extract_archive(zpath, tmp / "out")
+            except py7zr.DecompressionBombError:
+                pass
+            else:
+                raise AssertionError("expected py7zr to stop at the configured output limit")
+    assert not (tmp / "out").exists()
+    assert not list(tmp.glob(".kantan-*"))
+
+
 def test_7z_password() -> None:
     tmp = Path(tempfile.mkdtemp(prefix="7zpw-"))
     zpath = make_7z(tmp, "pw.7z", password="secret")
@@ -92,6 +125,8 @@ def main() -> int:
     print("PASS test_7z_roundtrip")
     test_7z_reports_files_and_bytes()
     print("PASS test_7z_reports_files_and_bytes")
+    test_7z_actual_decompressed_bytes_are_bounded_even_if_metadata_is_understated()
+    print("PASS test_7z_actual_decompressed_bytes_are_bounded_even_if_metadata_is_understated")
     test_7z_password()
     print("PASS test_7z_password")
     test_7z_evil_names_rejected()
