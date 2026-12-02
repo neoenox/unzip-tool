@@ -399,16 +399,21 @@ def _extract_into(archive: str | os.PathLike, dest: Path,
     total_bytes = _validate_archive_limits(entries)
     copied = 0
     class ProgressReader:
-        def __init__(self, source):
+        def __init__(self, source, expected_size):
             self.source = source
+            self.expected_size = expected_size
+            self.file_copied = 0
+
         def read(self, size):
             nonlocal copied
             data = self.source.read(size)
+            next_file_copied = self.file_copied + len(data)
+            if next_file_copied > self.expected_size:
+                raise ValueError(ARCHIVE_SIZE_MISMATCH_MESSAGE)
             next_copied = copied + len(data)
             if next_copied > MAX_TOTAL_UNCOMPRESSED_BYTES:
                 raise ValueError(ARCHIVE_SIZE_LIMIT_MESSAGE)
-            if next_copied > total_bytes:
-                raise ValueError(ARCHIVE_SIZE_MISMATCH_MESSAGE)
+            self.file_copied = next_file_copied
             copied = next_copied
             if on_bytes:
                 on_bytes(copied, total_bytes)
@@ -425,7 +430,10 @@ def _extract_into(archive: str | os.PathLike, dest: Path,
             else:
                 out.parent.mkdir(parents=True, exist_ok=True)
                 with open_member(member) as src, open(out, "xb") as fp:
-                    shutil.copyfileobj(ProgressReader(src), fp, length=1024 * 1024)
+                    reader = ProgressReader(src, entry.size)
+                    shutil.copyfileobj(reader, fp, length=1024 * 1024)
+                    if reader.file_copied != entry.size:
+                        raise ValueError(ARCHIVE_SIZE_MISMATCH_MESSAGE)
             if on_progress:
                 on_progress(i, len(entries))
     if kind == "zip":
