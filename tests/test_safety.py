@@ -10,6 +10,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 import rarfile
 
@@ -114,6 +115,52 @@ class SafetyTests(unittest.TestCase):
                 extract_archive(src, dest)
         self.assertEqual((dest / 'keep.txt').read_text(encoding='utf-8'), 'original')
         self.assertFalse(list(self.base.glob('.kantan-*')))
+
+    def test_rar_size_limit_is_rejected_from_metadata(self):
+        class FakeRar:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return None
+
+            def infolist(self):
+                return [
+                    SimpleNamespace(
+                        filename='large.bin',
+                        file_size=3,
+                        is_dir=lambda: False,
+                    )
+                ]
+
+        with patch('unzipper._setup_rar_tool'), patch(
+            'rarfile.RarFile', return_value=FakeRar()
+        ), patch('unzipper.MAX_TOTAL_UNCOMPRESSED_BYTES', 2):
+            with self.assertRaisesRegex(ValueError, '展開後サイズが上限'):
+                list_contents(self.base / 'fake.rar')
+
+    def test_7z_unknown_file_size_is_rejected(self):
+        import py7zr
+
+        class FakeSevenZip:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return None
+
+            def list(self):
+                return [
+                    SimpleNamespace(
+                        filename='unknown.bin',
+                        uncompressed=None,
+                        is_directory=False,
+                    )
+                ]
+
+        with patch('py7zr.SevenZipFile', return_value=FakeSevenZip()):
+            with self.assertRaisesRegex(ValueError, 'サイズを安全に確認できない'):
+                list_contents(self.base / 'unknown.7z')
 
     def test_unknown_negative_and_boolean_file_sizes_are_rejected(self):
         for size in (None, -1, True):
