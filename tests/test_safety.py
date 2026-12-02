@@ -162,6 +162,31 @@ class SafetyTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'サイズを安全に確認できない'):
                 list_contents(self.base / 'unknown.7z')
 
+    def test_7z_size_limit_is_not_mapped_to_password_error(self):
+        import py7zr
+
+        class FakeSevenZip:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return None
+
+            def list(self):
+                return [
+                    SimpleNamespace(
+                        filename='large.bin',
+                        uncompressed=3,
+                        is_directory=False,
+                    )
+                ]
+
+        with patch('py7zr.SevenZipFile', return_value=FakeSevenZip()), patch(
+            'unzipper.archive_needs_password', return_value=True
+        ), patch('unzipper.MAX_TOTAL_UNCOMPRESSED_BYTES', 2):
+            with self.assertRaisesRegex(ValueError, '展開後サイズが上限'):
+                list_contents(self.base / 'encrypted.7z', password=b'pw')
+
     def test_unknown_negative_and_boolean_file_sizes_are_rejected(self):
         for size in (None, -1, True):
             with self.subTest(size=size):
