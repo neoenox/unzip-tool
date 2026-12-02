@@ -14,7 +14,16 @@ from unittest.mock import patch
 import rarfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from unzipper import PasswordRequiredError, clean_staging, default_dest_for, extract_archive, error_message
+from unzipper import (
+    Entry,
+    PasswordRequiredError,
+    _validate_archive_limits,
+    clean_staging,
+    default_dest_for,
+    extract_archive,
+    error_message,
+    list_contents,
+)
 
 
 class SafetyTests(unittest.TestCase):
@@ -74,6 +83,60 @@ class SafetyTests(unittest.TestCase):
         self.assertEqual((dest / 'a.txt').read_text(), 'original')
         self.assertNotEqual(result, dest)
         self.assertEqual((result / 'a.txt').read_text(), 'new')
+
+    def test_zip_entry_limit_is_rejected_before_output(self):
+        src = self.archive([('a.txt', 'a'), ('b.txt', 'b')])
+        with patch('unzipper.MAX_ARCHIVE_ENTRIES', 1):
+            with self.assertRaisesRegex(ValueError, '項目数が上限'):
+                extract_archive(src, self.base / 'out')
+        self.assertFalse((self.base / 'out').exists())
+        self.assertFalse(list(self.base.glob('.kantan-*')))
+
+    def test_tar_entry_limit_stops_metadata_iteration(self):
+        src = self.base / 'many.tar'
+        with tarfile.open(src, 'w') as tf:
+            for name in ('a.txt', 'b.txt'):
+                info = tarfile.TarInfo(name)
+                info.size = 1
+                tf.addfile(info, io.BytesIO(b'x'))
+        with patch('unzipper.MAX_ARCHIVE_ENTRIES', 1):
+            with self.assertRaisesRegex(ValueError, '項目数が上限'):
+                list_contents(src)
+        self.assertFalse((self.base / 'out').exists())
+
+    def test_uncompressed_size_limit_preserves_existing_destination(self):
+        src = self.archive([('a.txt', 'abc')])
+        dest = self.base / 'out'
+        dest.mkdir()
+        (dest / 'keep.txt').write_text('original', encoding='utf-8')
+        with patch('unzipper.MAX_TOTAL_UNCOMPRESSED_BYTES', 2):
+            with self.assertRaisesRegex(ValueError, '展開後サイズが上限'):
+                extract_archive(src, dest)
+        self.assertEqual((dest / 'keep.txt').read_text(encoding='utf-8'), 'original')
+        self.assertFalse(list(self.base.glob('.kantan-*')))
+
+    def test_unknown_negative_and_boolean_file_sizes_are_rejected(self):
+        for size in (None, -1, True):
+            with self.subTest(size=size):
+                with self.assertRaisesRegex(ValueError, 'サイズを安全に確認できない'):
+                    _validate_archive_limits([Entry('a.bin', size, False)])
+
+    def test_streamed_bytes_cannot_exceed_archive_metadata(self):
+        src = self.archive([('a.bin', 'three')])
+        with patch(
+            'unzipper.list_contents',
+            return_value=[Entry('a.bin', 1, False)],
+        ):
+            with self.assertRaisesRegex(ValueError, '事前情報と一致しない'):
+                extract_archive(src, self.base / 'out')
+        self.assertFalse((self.base / 'out').exists())
+        self.assertFalse(list(self.base.glob('.kantan-*')))
+
+    def test_archive_size_at_limit_is_allowed(self):
+        src = self.archive([('a.bin', 'abc')])
+        with patch('unzipper.MAX_TOTAL_UNCOMPRESSED_BYTES', 3):
+            result = extract_archive(src, self.base / 'out')
+        self.assertEqual((result / 'a.bin').read_text(encoding='utf-8'), 'abc')
 
     def test_byte_progress_advances_inside_large_file(self):
         src = self.archive([('a.bin', b'x' * (3 * 1024 * 1024)), ('b', b'abc')])
